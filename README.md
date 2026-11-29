@@ -123,6 +123,7 @@ It can also turn a repeated mistake into an automatic check, and write a GitHub 
 | [Using Ratchet](docs/guide.md) | A full run step by step, everything it sets up, approvals, accepting findings, specs, CI and more questions |
 | [How it works](docs/how-it-works.md) | The gates in depth, screen checks, who reviews and how, choosing models, flaky tests, proof receipts, each CLI's enforcement |
 | [Reference](docs/reference.md) | What's in the repo, installing by hand, every command the agent runs, and running Ratchet's own tests |
+| [Changelog](CHANGELOG.md) | Version history from the git record |
 | [Security](SECURITY.md) | How to report a vulnerability |
 
 ## License
