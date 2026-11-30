@@ -47,7 +47,9 @@ ratchet-loop/
 | `--host all` | the Claude copy, the shared copy, and hooks for four CLIs (Claude Code, Codex, Gemini, Copilot); OpenCode is not part of it |
 | `--project` | Claude's copy and every CLI's hook config go into the current repo (`.claude/`, `.codex/`, `.gemini/`, `.github/hooks/`, `.opencode/plugins/`) instead of your home folder. The shared skills copy for Codex, Gemini and Copilot still goes to `~/.ratchet-loop` (or `$RATCHET_HOME`), and the project hook files point at it |
 
-It is safe to run twice: skill folders are replaced, hooks are not duplicated, and your own hooks and settings are left alone. Claude Code and Codex can also load the repo as a plugin through their manifests (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`). Hooks only: `ratchet.py install-hooks --host <cli> [--scope project|user] [--dry-run] [--uninstall]`.
+It is safe to run twice: skill folders are replaced, hooks inside that one CLI config file are replaced rather than stacked, and your own hooks and settings are left alone. Claude Code and Codex can also load the repo as a plugin through their manifests (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`). Claude Code loads `hooks/hooks.json` from the plugin root by default. Anthropic's plugin docs say a manifest `hooks` value is loaded together with that default file, so `.claude-plugin/plugin.json` does not set `hooks`. Stop, UserPromptSubmit, and PreToolUse in `hooks/hooks.json` are the plugin registration, once. Codex uses an explicit `hooks` field instead of the default file, so `.codex-plugin/plugin.json` keeps `./hooks/hooks.json` and names that file once. A Claude Code session was not run here. The docs are why the field is omitted; a live session still has to show that those three hooks fire once.
+
+A plugin's `hooks/hooks.json` and an `install-hooks` config are separate registrations. Nothing in this repo merges them, and `run_hook` has no once-per-event guard. `doctor` names a plugin directory when it can see one enabled on disk, and it warns when that directory and an install-hooks config are both present. The warning says session load is unchecked. Copilot has no plugin manifest; its hooks come only from `install-hooks`. Hooks only: `ratchet.py install-hooks --host <cli> [--scope project|user] [--dry-run] [--uninstall]`.
 
 OpenCode is not detected on its own, so install it with `install-hooks --host opencode`. With `--scope project` (the default for `install-hooks`), the OpenCode plugin goes in `.opencode/plugins/ratchet.js` in the repo. With `--scope user`, it goes in `~/.config/opencode/plugins/ratchet.js`. A folder set by `OPENCODE_CONFIG_DIR` or `XDG_CONFIG_HOME` moves that user path. Running the OpenCode install again changes nothing when the plugin is up to date. Uninstalling the OpenCode plugin removes only Ratchet's own file. In OpenCode's plugins folder, a file of the same name that is not Ratchet's is never overwritten or removed. `ratchet.py doctor` lists OpenCode and says if its plugin is installed. Restart OpenCode after installing so it loads the plugin.
 
@@ -162,6 +164,7 @@ python3 tests/test_dm_plan_extend.py
 python3 tests/test_dm_table.py
 python3 tests/test_docs.py
 python3 tests/test_docs_accuracy.py
+python3 tests/test_doctor_plugin.py
 python3 tests/test_engine_split.py
 python3 tests/test_director_redesign.py
 python3 tests/test_flaky.py

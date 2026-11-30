@@ -20044,10 +20044,30 @@ def cmd_doctor(args):
     hs = hooks_status(root, cfg)
     print(f"Host running this command: {hs['host']} (provider {detect_host(cfg)})")
     for h in HOOK_HOSTS:
-        found = [f"{scope}: {p}" for scope, p in installed_hook_files(h, root)]
-        if h in ("claude", "codex"):
-            found.append("(or installed as a plugin — hooks/hooks.json)")
-        print(f"  {h:<8} " + ("; ".join(found) if found else "not installed"))
+        files = installed_hook_files(h, root)
+        sources = plugin_hook_sources(h, root)
+        parts = [f"{scope}: {p}" for scope, p in files]
+        parts.extend(s["detail"] for s in sources if s["kind"] == "directory")
+        missing = [s["detail"] for s in sources if s["kind"] == "missing"]
+        if parts:
+            line = "; ".join(parts + missing)
+        elif missing:
+            line = "not installed (" + "; ".join(missing) + ")"
+        else:
+            line = "not installed"
+        print(f"  {h:<8} {line}")
+        dirs = [s for s in sources if s["kind"] == "directory"]
+        if files and dirs:
+            paths = ", ".join(str(s["path"]) for s in dirs)
+            if h == "codex":
+                print(f"  ! codex: Ratchet hooks are in the CLI config and a plugin directory is also enabled ({paths}). "
+                      "Codex registers plugin hooks separately from that config, so both can run on one event. "
+                      "Hook trust and session load are unchecked.")
+            else:
+                who = "Claude Code" if h == "claude" else "That CLI"
+                print(f"  ! {h}: Ratchet hooks are in the CLI config and a plugin directory is also enabled ({paths}). "
+                      f"{who} registers plugin hooks separately from that config, so both can run on one event. "
+                      "Session load is unchecked.")
     found = [f"{scope}: {p}" for scope in ("project", "user")
              if _opencode_is_ours(p := opencode_plugin_path(scope, root))]
     print(f"  {OPENCODE_HOST:<8} " + ("; ".join(found) if found else "not installed"))
@@ -20126,6 +20146,279 @@ def _safe_config(root: Path) -> dict:
         return Ctx(root).config()
     except (Exception, SystemExit):
         return {}
+
+
+def _quiet_json(path: Path):
+    """A JSON object or list, or None. Doctor reads other programs' config and must not die when it is bad."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, (dict, list)) else None
+
+
+def _expand_dir(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return Path(value).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
+def _plugin_id_name(plugin_id: str) -> str:
+    return plugin_id.split("@", 1)[0].strip()
+
+
+def _manifest_name(path: Path):
+    data = _quiet_json(path)
+    if not isinstance(data, dict):
+        return None
+    name = data.get("name")
+    return name if isinstance(name, str) else None
+
+
+def _is_ratchet_plugin_root(path: Path) -> bool:
+    """True when this directory is a Ratchet Loop plugin whose hook file calls ratchet.py.
+    The manifest name alone is not a hook install: the hooks file has to be there too."""
+    try:
+        if not path.is_dir():
+            return False
+    except OSError:
+        return False
+    names = [_manifest_name(path / rel) for rel in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json")]
+    if "ratchet-loop" not in names:
+        return False
+    try:
+        text = (path / "hooks" / "hooks.json").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return "ratchet.py" in text
+
+
+def _claude_settings_enabled(root: Path) -> dict:
+    """Effective enabledPlugins entries named ratchet-loop. User, then project, then local: the later file wins.
+    A value that is not true or false is recorded as 'other' and is not treated as on. Managed settings and the
+    --settings flag are not files doctor can see from here."""
+    out = {}
+    for scope, path in (
+        ("user", Path.home() / ".claude" / "settings.json"),
+        ("project", root / ".claude" / "settings.json"),
+        ("local", root / ".claude" / "settings.local.json"),
+    ):
+        data = _quiet_json(path)
+        enabled = data.get("enabledPlugins") if isinstance(data, dict) else None
+        if not isinstance(enabled, dict):
+            continue
+        for key, val in enabled.items():
+            if not isinstance(key, str) or _plugin_id_name(key) != "ratchet-loop":
+                continue
+            if val is True or val is False:
+                out[key] = (val, f"{scope} settings {path}")
+            else:
+                out[key] = ("other", f"{scope} settings {path}")
+    return out
+
+
+def _claude_plugins_root() -> Path:
+    override = os.environ.get("CLAUDE_CODE_PLUGIN_CACHE_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".claude" / "plugins"
+
+
+def _claude_install_records() -> list:
+    """[(plugin id, entry)] from installed_plugins.json, version 2: plugins is a map of id to a list of records
+    with scope, installPath, and version. A record that is not that shape is skipped."""
+    data = _quiet_json(_claude_plugins_root() / "installed_plugins.json")
+    plugins = data.get("plugins") if isinstance(data, dict) else None
+    if not isinstance(plugins, dict):
+        return []
+    out = []
+    for plugin_id, entries in plugins.items():
+        if not isinstance(plugin_id, str) or _plugin_id_name(plugin_id) != "ratchet-loop":
+            continue
+        if isinstance(entries, dict):
+            entries = [entries]
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if isinstance(entry, dict):
+                out.append((plugin_id, entry))
+    return out
+
+
+def _record_applies_here(entry: dict, root: Path) -> bool:
+    """User-scope installs apply in every project. Project and local installs apply only for their projectPath."""
+    scope = entry.get("scope")
+    if scope in ("project", "local"):
+        project = _expand_dir(entry.get("projectPath")) if isinstance(entry.get("projectPath"), str) else None
+        try:
+            return project is not None and project == root.resolve()
+        except OSError:
+            return False
+    return scope in (None, "user")
+
+
+def _plugin_flag(enabled: dict, plugin_id: str):
+    """('on'|'off'|'other'|'default', where). 'default' means no settings entry names this id."""
+    if plugin_id not in enabled:
+        return "default", ""
+    val, where = enabled[plugin_id]
+    if val is True:
+        return "on", where
+    if val is False:
+        return "off", where
+    return "other", where
+
+
+def _claude_enable_clause(flag: str, where: str) -> str:
+    if flag == "on":
+        return f"enabled in {where}"
+    return "no enabledPlugins entry names it, and Claude's default for an unset plugin is on"
+
+
+def _remember_plugin_dir(found: list, seen: set, path, detail: str, plugin_id: str):
+    if path is None or not _is_ratchet_plugin_root(path):
+        return
+    try:
+        key = str(path.resolve())
+    except OSError:
+        return
+    if key in seen:
+        return
+    seen.add(key)
+    found.append((path, detail, plugin_id))
+
+
+def _claude_plugin_sources(root: Path) -> list:
+    """Claude Code plugin directories doctor can see on disk, plus enabled ids that have no directory.
+    Nothing here is the running session's plugin list. CLAUDE_PLUGIN_ROOT and CLAUDE_CODE_PLUGIN_DIRS are read
+    only when this process inherited them."""
+    enabled = _claude_settings_enabled(root)
+    found, seen = [], set()
+    root_env = _expand_dir(os.environ.get("CLAUDE_PLUGIN_ROOT"))
+    if root_env is not None:
+        _remember_plugin_dir(found, seen, root_env, "CLAUDE_PLUGIN_ROOT is set on this process", "")
+    inline_flag, inline_where = _plugin_flag(enabled, "ratchet-loop@inline")
+    if inline_flag not in ("off", "other"):
+        clause = _claude_enable_clause(inline_flag, inline_where)
+        for raw in os.environ.get("CLAUDE_CODE_PLUGIN_DIRS", "").split(os.pathsep):
+            path = _expand_dir(raw)
+            if path is not None:
+                _remember_plugin_dir(
+                    found, seen, path,
+                    f"CLAUDE_CODE_PLUGIN_DIRS on this process, ratchet-loop@inline, {clause}",
+                    "ratchet-loop@inline")
+    for plugin_id, entry in _claude_install_records():
+        flag, where = _plugin_flag(enabled, plugin_id)
+        if flag in ("off", "other"):
+            continue
+        if not _record_applies_here(entry, root):
+            continue
+        path = _expand_dir(entry.get("installPath"))
+        if path is not None:
+            _remember_plugin_dir(found, seen, path, f"install record {plugin_id}, {_claude_enable_clause(flag, where)}",
+                                 plugin_id)
+    skills_flag, skills_where = _plugin_flag(enabled, "ratchet-loop@skills-dir")
+    if skills_flag not in ("off", "other"):
+        clause = _claude_enable_clause(skills_flag, skills_where)
+        for base in (Path.home() / ".claude" / "skills", root / ".claude" / "skills"):
+            try:
+                children = list(base.iterdir()) if base.is_dir() else []
+            except OSError:
+                children = []
+            for child in children:
+                _remember_plugin_dir(found, seen, child, f"skills directory ratchet-loop@skills-dir, {clause}",
+                                     "ratchet-loop@skills-dir")
+    sources = [{"kind": "directory", "path": path, "id": plugin_id,
+                "detail": f"plugin directory {path} ({detail}; session load is unchecked)"}
+               for path, detail, plugin_id in found]
+    have = {s["id"] for s in sources}
+    for plugin_id, (val, where) in enabled.items():
+        if val is not True or plugin_id in have or plugin_id.endswith("@inline"):
+            continue
+        sources.append({"kind": "missing", "path": None, "id": plugin_id,
+                        "detail": (f"{plugin_id} is enabled in {where}, and no Ratchet Loop plugin copy was found; "
+                                   "session load is unchecked")})
+    return sources
+
+
+_CODEX_PLUGIN_TABLE_RE = re.compile(r'^\s*\[plugins\.(?:"([^"\n]+)"|([A-Za-z0-9_-]+))\s*\]\s*(?:#.*)?$')
+_CODEX_ENABLED_RE = re.compile(r"^\s*enabled\s*=\s*(true|false)\s*(?:#.*)?$", re.IGNORECASE)
+_CODEX_TABLE_RE = re.compile(r"^\s*\[")
+
+
+def _codex_plugin_flags(text: str) -> dict:
+    """{id: True, False, or None} from [plugins."id"] tables in Codex's user config.toml.
+    None means the table exists and does not set enabled (Codex treats that as on). This reads only that table
+    shape. A plugin written some other way is not reported."""
+    current = None
+    out = {}
+    for line in text.splitlines():
+        matched = _CODEX_PLUGIN_TABLE_RE.match(line)
+        if matched:
+            current = matched.group(1) if matched.group(1) is not None else matched.group(2)
+            out.setdefault(current, None)
+            continue
+        if _CODEX_TABLE_RE.match(line):
+            current = None
+            continue
+        if current is None:
+            continue
+        enabled = _CODEX_ENABLED_RE.match(line)
+        if enabled:
+            out[current] = enabled.group(1).lower() == "true"
+    return out
+
+
+def _codex_plugin_sources() -> list:
+    """Codex plugin cache copies whose user config.toml table is not enabled = false.
+    Hook trust is a separate Codex record doctor does not read, so a copy here is not a running hook."""
+    config = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "config.toml"
+    try:
+        text = config.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return []
+    sources = []
+    for plugin_id, flag in _codex_plugin_flags(text).items():
+        if _plugin_id_name(plugin_id) != "ratchet-loop" or flag is False:
+            continue
+        name, sep, market = plugin_id.partition("@")
+        if not sep or not name or not market:
+            continue
+        on_clause = "enabled" if flag is True else "enabled is unset, which Codex treats as on"
+        cache = config.parent / "plugins" / "cache" / market / name
+        copies = []
+        if cache.is_dir():
+            try:
+                children = sorted(cache.iterdir())
+            except OSError:
+                children = []
+            for child in children:
+                if _is_ratchet_plugin_root(child):
+                    copies.append(child)
+        if copies:
+            for child in copies:
+                sources.append({"kind": "directory", "path": child, "id": plugin_id,
+                                "detail": (f"plugin directory {child} (Codex config {config} lists {plugin_id} as "
+                                           f"{on_clause}; hook trust is unchecked; session load is unchecked)")})
+        else:
+            sources.append({"kind": "missing", "path": None, "id": plugin_id,
+                            "detail": (f"{plugin_id} is listed in {config} as {on_clause}, and no plugin copy was "
+                                       f"found under {cache}; hook trust is unchecked; session load is unchecked")})
+    return sources
+
+
+def plugin_hook_sources(host: str, root: Path) -> list:
+    """On-disk Claude Code or Codex plugin evidence for `host`. Gemini and Copilot have no plugin manifest.
+    kind 'directory' is a Ratchet Loop plugin directory that is not turned off. kind 'missing' is an enabled id
+    with no such directory. Neither kind means the current session loaded the plugin."""
+    if host == "claude":
+        return _claude_plugin_sources(root)
+    if host == "codex":
+        return _codex_plugin_sources()
+    return []
 
 
 def installed_hook_files(host: str, root: Path) -> list:
@@ -20428,7 +20721,10 @@ def hooks_status(root: Path, cfg=None) -> dict:
     # Unknown host (e.g. unrecognised host_provider): we cannot tell which CLI this is, so a heartbeat from ANY
     # host counts as evidence that hooks run in this project. Documented; doctor prints the host as "unknown".
     host = VENDOR_TO_HOST.get(detect_host(cfg or {}), "unknown")
-    installed = bool(installed_hook_files(host, root))
+    # CLI config, or a Claude/Codex plugin directory that is enabled on disk. Not "loaded in this session":
+    # that list lives in the running CLI, and doctor cannot see it from these files.
+    installed = bool(installed_hook_files(host, root)) or any(
+        s["kind"] == "directory" for s in plugin_hook_sources(host, root))
     hb = read_heartbeat(root)
     entries = [e for e in hb.values()
                if isinstance(e, dict) and (host == "unknown" or e.get("host") == host)]
