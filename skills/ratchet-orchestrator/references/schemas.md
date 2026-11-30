@@ -569,7 +569,7 @@ Runtime files: `.ratchet/hook-heartbeat.json` (last time each hook fired and via
 | key | type | meaning |
 |---|---|---|
 | `host` | string | `claude`, `codex`, `gemini`, `copilot` or `unknown` (from `host_provider` / environment) |
-| `installed` | bool | a project or user hook config for `host` contains Ratchet hooks |
+| `installed` | bool | a project or user hook config for `host` contains Ratchet hooks, or a Claude Code or Codex plugin directory for Ratchet Loop is enabled on disk (an `installed_plugins.json` record that applies here, a plugin under the Claude skills directory, a directory in `CLAUDE_CODE_PLUGIN_DIRS` or `CLAUDE_PLUGIN_ROOT` on this process, or a Codex cache copy whose `config.toml` plugin table is not `enabled = false`). This is not a check that the current session loaded the plugin. Gemini and Copilot have no plugin manifest |
 | `heartbeat_seen` | bool | the heartbeat has an entry from `host` (any host if `host` is `unknown`) |
 | `fresh` | bool | such an entry has an `at` timestamp within the last 24 hours and not more than 5 minutes in the future |
 | `enforcing` | bool | the guard or stop heartbeat from `host` is fresh, and neither of those hooks broke on its last run. A recent `hook_errors` entry for that event and host, logged at or after its heartbeat (or with no heartbeat for that event), means it crashed, even when the heartbeat is fresh; so does an unresolved crash in `hook-crashes/`, whatever its age. Crashes are judged per (host, event): only a heartbeat or clean run from the host that crashed clears that crash, and with `host` `unknown` any host's unresolved guard or stop crash keeps this false. The next clean run of that hook on that host makes it count again |

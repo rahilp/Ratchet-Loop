@@ -54,6 +54,7 @@ Other dates in this section are the author dates on the commits.
 
 ### Fixed
 
+- **Doctor plugin check, without a second Claude hooks registration.** Claude Code loads `hooks/hooks.json` by default and merges a manifest `hooks` path with that file, so `.claude-plugin/plugin.json` does not set `hooks`. Stop, UserPromptSubmit, and PreToolUse stay in `hooks/hooks.json`. `doctor` reports a Claude Code or Codex plugin directory only when it can see one enabled on disk, and it warns when that directory and an `install-hooks` config are both present. It does not treat the repo's own `hooks/hooks.json` as proof the plugin is loaded. Codex's manifest is unchanged. Copilot is unchanged. No marketplace file was added.
 - **Doc checks after the README move** ([#2](https://github.com/rahilp/Ratchet-Loop/pull/2), merged 2026-11-03T00:34:51Z, `696103c`). `test_split_check` reads the test list from the combined docs. Follow-ups on 2026-11-05 (`cef775a`) and 2026-11-06 (`3d24044`) normalize a wall-clock probe timestamp and point doc-content checks at those combined docs.
 - **Hook crash on non-object JSON stdin** (2026-10-28, `618da84`). Codex `list` no longer calls `.get()` on a non-object.
 - **Three review-round deadlocks** (2026-10-23 to 2026-10-25). Scoped review shows real changes first. A reviewer pin change reopens the round. A carried fix-round pick respects a fresh pin. `approve-changes` stamps the prior pin, not the resolved reviewers.
